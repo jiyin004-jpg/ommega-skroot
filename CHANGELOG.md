@@ -1,5 +1,10 @@
 # 更新日志
 
+## 1.0.13
+
+- 基于 ommega 1.8.1 热修包（`versionCode 1008174`、提交 `0508e97`）重打，同步新的 `ommega-inject`（包含未跟踪 `BC_ACQUIRE_DONE` 的 completion 队列修复）、新的 `ommega-policy`（含 Android 16/17 policycap 兼容）以及 `adbrd` / `resetprop`。
+- 模块外壳脚本与 1.0.12 相同，无逻辑改动。
+
 ## 1.0.12
 
 - 修复 Android 16/17 上 `ommega-policy` 解析失败导致 SELinux 规则一条都没应用的问题：内核 policy 新增了 `netif_wildcard`、`genfs_seclabel_wildcard`、`functionfs_seclabel` 三个 capability，旧 libsepol（3.7）的 `validate_policycaps` 遇到未知位会整份拒绝。补上名字表后 `--live --apply` 恢复正常。
