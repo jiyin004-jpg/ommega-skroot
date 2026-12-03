@@ -2,8 +2,8 @@
 
 ## 1.0.13
 
-- 基于 ommega 1.8.1 热修包（`versionCode 1008174`、提交 `0508e97`）重打，同步新的 `ommega-inject`（包含未跟踪 `BC_ACQUIRE_DONE` 的 completion 队列修复）、新的 `ommega-policy`（含 Android 16/17 policycap 兼容）以及 `adbrd` / `resetprop`。
-- 模块外壳脚本与 1.0.12 相同，无逻辑改动。
+- 包含 ommega 1.8.1 的 A 端二进制：`ommega-inject`（含未跟踪 `BC_ACQUIRE_DONE` 的 completion 队列修复）、`ommega-policy`（含 Android 16/17 policycap 兼容）以及 `adbrd` / `resetprop`。
+- 模块外壳脚本沿用现有实现。
 
 ## 1.0.12
 
