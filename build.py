@@ -3,7 +3,7 @@
 
 做三件事：
   1. 用 NDK 编模块壳 libommega_skroot.so（SKRoot SDK 静态链进去）；
-  2. 把 A 端二进制（keymint / ommega-inject / resetprop / ommega-policy / adbrd）
+  2. 把 A 端二进制（ommega-inject / resetprop / ommega-policy / adbrd）
      从 ommega 的发布包或构建产物里取出来，摆进 OmmegaCore/libs/arm64-v8a/；
   3. 组包成 SKRoot 认的 zip：libommega_skroot.so + webroot/ + OmmegaCore/。
 
@@ -38,7 +38,7 @@ CORE_SUBDIR = "OmmegaCore"
 ABI = "arm64-v8a"
 
 # A 端发布包里这几个是必须有的；缺一个就说明取错包了。
-REQUIRED_BINS = ("keymint", "ommega-inject", "resetprop", "ommega-policy")
+REQUIRED_BINS = ("ommega-inject", "resetprop", "ommega-policy")
 
 # core/ 下要整份搬进 OmmegaCore/ 的东西（脚本 + 资源）。
 CORE_FILES = (
@@ -216,7 +216,6 @@ def verify(so: Path, zp: Path) -> None:
         names = set(z.namelist())
         need = {MODULE_SO_NAME, "webroot/index.html", "webroot/ksu-shim.js",
                 f"{CORE_SUBDIR}/service.sh", f"{CORE_SUBDIR}/boot.sh",
-                f"{CORE_SUBDIR}/libs/{ABI}/keymint",
                 f"{CORE_SUBDIR}/libs/{ABI}/ommega-inject"}
         missing = need - names
         if missing:

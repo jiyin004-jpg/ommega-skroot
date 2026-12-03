@@ -25,6 +25,7 @@ PROP_FILE="$MODDIR/module.prop"
 if [ "$MODE" = "--boot" ]; then
   exec sh "$MODDIR/boot.sh" "$MODE"
 fi
+
 # sepolicy 的 apply 放在 post-fs-data.sh（比 keystore2 和本脚本都早）。这里不再调，
 # 之前在这里调过两次都把后面的注入器启动卡死了（injector 根本没起来）。
 
@@ -42,7 +43,16 @@ mkdir -p "$STATE_DIR" "$STATE_DIR/run" "$STATE_DIR/conf" "$STATE_DIR/db"
 # 以前这里的 `>> $STATE_DIR/logs/xxx.log` 会先把文件建出来（内容是空的），
 # 用户看到的就是「没开日志却多了一堆空 log」。关着时一概重定向到 /dev/null。
 debug_logging_enabled() {
-  val=$(grep -iE '^[[:space:]]*(debug_logging|debug|verbose)[[:space:]]*:' /data/misc/ommega/config 2>/dev/null | head -n1 | sed 's/^[^:]*:[[:space:]]*//' | tr -d '\r' | tr 'A-Z' 'a-z')
+  val=$(grep -iE '^[[:space:]]*(debug_logging|debug|verbose)[[:space:]]*:' /data/misc/keystore/ommega/config 2>/dev/null | head -n1 | sed 's/^[^:]*:[[:space:]]*//' | tr -d '\r' | tr 'A-Z' 'a-z')
+  case "$val" in
+    1|true|yes|on) return 0 ;;
+  esac
+  return 1
+}
+
+# adbr 默认关。关着时不起监管进程：Rust 守护每 5 秒看这个开关，开了会自己拉起。
+adbr_enabled() {
+  val=$(grep -iE '^[[:space:]]*adbr[[:space:]]*:' /data/misc/keystore/ommega/config 2>/dev/null | head -n1 | sed 's/^[^:]*:[[:space:]]*//' | tr -d '\r' | tr 'A-Z' 'a-z')
   case "$val" in
     1|true|yes|on) return 0 ;;
   esac
@@ -50,8 +60,8 @@ debug_logging_enabled() {
 }
 
 if debug_logging_enabled; then
-  mkdir -p /data/misc/ommega/logs
-  LOG_DIR=/data/misc/ommega/logs
+  mkdir -p /data/misc/keystore/ommega/logs
+  LOG_DIR=/data/misc/keystore/ommega/logs
 else
   LOG_DIR=/dev/null
 fi
@@ -76,35 +86,51 @@ update_status() {
   sed -i 's/^description=.*/description='"$status"'/' "$PROP_FILE" 2>/dev/null || true
 }
 
-pid_matches_script() {
-  pid=$1
-  script=$2
-  [ -r "/proc/$pid/cmdline" ] || return 1
-  cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
-  # `--` 不能省：token 可能是 "--daemon" 这种以 - 开头的东西，不加就被 grep 当成选项，
-  # 直接报错返回非 0 —— 巡检永远认为进程不在，module.prop 也就永远停在「启动中」。
-  echo "$cmdline" | grep -F -- "$script" >/dev/null 2>&1
+# ---- 进程身份：pid + 启动时刻 ----
+# 守护自举（memfd 重生）之后，cmdline 里已经没有模块路径了，进程名也换成了系统
+# HAL 的名字 —— `grep 路径` / `grep --daemon` 认人的办法全都失效，硬用会在
+# 「判定没跑 → 再起一份」上无限循环。改成认「pid + /proc/<pid>/stat 第 22 字段
+# （启动时刻）」：pid 会被复用，启动时刻不会。
+proc_start_time() {
+  [ -r "/proc/$1/stat" ] || return 1
+  # 先把换行去掉：comm 里夹换行时（脚本用 echo 写 comm 会带 \n），stat 会变两行，
+  # awk 拿到的 $20 就不是 starttime 了。
+  tr -d '\n' < "/proc/$1/stat" 2>/dev/null | sed 's/^.*) //' | awk '{print $20}'
 }
 
-# keymint 守护的 cmdline 只剩 `keymint`（参数 ——daemon 在 /proc 里读不到），
-# 而且 pidfile 可能丢（daemon 自己管锁、或者启动那一下没写成）。
-# 所以巡检不能只信 pidfile：丢了就当场扫一遍进程，找到了顺手把 pidfile 补回去。
-# 以前只认 pidfile + `--daemon` 字符串，结果每次都判没起、kill_all 重来，keymint 反复被杀。
-keymint_alive() {
-  pid=$1
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && pid_matches_script "$pid" "keymint"; then
+# pidfile 统一是 `pid starttime` 两列；老格式只有 pid，那就只能看它还在不在。
+pidfile_pid() { awk 'NR==1{print $1}' "$1" 2>/dev/null; }
+pidfile_stamp() { awk 'NR==1{print $2}' "$1" 2>/dev/null; }
+
+pid_alive_at() {
+  [ -n "$1" ] || return 1
+  kill -0 "$1" 2>/dev/null || return 1
+  if [ -z "$2" ] || [ "$2" = 0 ]; then
     return 0
   fi
-  for p in $(pgrep -f "$MODDIR/libs/.*/keymint" 2>/dev/null); do
-    cmd=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)
-    case "$cmd" in
-      *--daemon*)
-        echo "$p" > "$RUN_DIR/keymint-daemon.pid" 2>/dev/null
-        return 0
-        ;;
-    esac
-  done
-  return 1
+  now=$(proc_start_time "$1")
+  [ -n "$now" ] && [ "$now" = "$2" ]
+}
+
+pidfile_alive() {
+  [ -r "$1" ] || return 1
+  pid_alive_at "$(pidfile_pid "$1")" "$(pidfile_stamp "$1")"
+}
+
+write_pidfile() {
+  stamp=$(proc_start_time "$2")
+  mkdir -p "${1%/*}" 2>/dev/null
+  printf '%s %s\n' "$2" "${stamp:-0}" > "$1" 2>/dev/null
+}
+
+# 兼容旧调用点：keymint 守护只看它自己的 pidfile。
+keymint_alive() {
+  pidfile_alive "$RUN_DIR/keymint-daemon.pid"
+}
+
+# 从名字表里取某个角色的伪装路径（daemon 开机时挑好写进去的）。
+stealth_name() {
+  sed -n "s/^$1=//p" /data/misc/keystore/ommega/conf/stealth.names 2>/dev/null | head -n 1
 }
 
 # 启动一个守护（脚本或 ELF）并按 pidfile 守着。
@@ -112,28 +138,31 @@ start_daemon() {
   script=$1
   pidfile=$2
 
-  if [ -f "$pidfile" ]; then
-    pid=$(cat "$pidfile" 2>/dev/null)
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && pid_matches_script "$pid" "$script"; then
-      return 0
-    fi
-    rm -f "$pidfile"
-  fi
+  pidfile_alive "$pidfile" && return 0
+  rm -f "$pidfile"
 
-  # 脚本用 sh 跑（ELF 直接 exec）。injector 是 shell 脚本，而且必须由本脚本这支
-  #  fork 出来的 sh 去读 —— 外部起个进程去读模块目录会被 SELinux 拒掉。
+  # 脚本不再用 `sh /模块路径/脚本` 起：那样 cmdline 里直接写着我们的目录。
+  # 模块里的 keymint 能当启动器 —— 脚本读进 memfd，`sh -s` 从标准输入读，
+  # 进程名换成名字表里挑好的系统 HAL 名字。启动器不在才退回普通启动。
   case "$script" in
-    *.sh|*/daemon-injector) sh "$script" & ;;
+    *.sh|*/daemon-injector)
+      cast_fake=$(stealth_name injector)
+      cast_km=$(find_module_bin 2>/dev/null)
+      if [ -n "$cast_fake" ] && [ -n "$cast_km" ]; then
+        OMMEGA_MODDIR="$MODDIR" "$cast_km" --exec-script "$script" "$cast_fake" >/dev/null 2>&1 &
+      else
+        sh "$script" >/dev/null 2>&1 &
+      fi
+      ;;
     *) "$script" & ;;
   esac
   pid=$!
-  echo $pid > "$pidfile"
   sleep 1
-  if ! kill -0 "$pid" 2>/dev/null || ! pid_matches_script "$pid" "$script"; then
-    rm -f "$pidfile"
-    return 1
-  fi
-  return 0
+  # pidfile 由脚本/守护自己写（setsid 那条路的 $! 未必是最终进程）。
+  pidfile_alive "$pidfile" && return 0
+  pid_alive_at "$pid" "" && return 0
+  rm -f "$pidfile"
+  return 1
 }
 
 # sepolicy 自愈：KernelSU 系重启之后规则会丢（Magisk 自己会重放），payload 进到 keystore2
@@ -147,27 +176,29 @@ SEPOLICY_STAMP=$RUN_DIR/sepolicy.applied
 # 以前这里只写死 ksud 的绝对路径，非 KSU 的机器上这个函数直接 return 0、一次都没
 # apply 过 —— 症状是开机后 20 秒（service 阶段）规则失效，payload 读 injector.toml
 # 吃 EACCES，keymint 一条链都出不来，而面板看着一切正常。
-# 结果跟其它日志一起落数据根的 logs，不再用 /data/local/tmp（shell 的公共目录）。
-SEPOLICY_LOG=/data/misc/ommega/logs/sepolicy-apply.log
+# 结果跟其它日志一起落数据根的 logs，不再用 /data/local/tmp（那是 shell 的公共目录）。
+SEPOLICY_LOG=${DATA_ROOT:-/data/misc/keystore/ommega}/logs/sepolicy-apply.log
 [ -f "$MODDIR/sepolicy_apply.sh" ] && . "$MODDIR/sepolicy_apply.sh"
 ensure_sepolicy() {
   [ -f "$MODDIR/sepolicy.rule" ] || return 0
   command -v ommega_apply_sepolicy >/dev/null 2>&1 || return 0
-  now=$(date +%s 2>/dev/null || echo 0)
-  last=$(cat "$SEPOLICY_STAMP" 2>/dev/null || echo 0)
-  case "$now" in ''|*[!0-9]*) now=0 ;; esac
-  case "$last" in ''|*[!0-9]*) last=0 ;; esac
-  if [ "$now" -gt 0 ] && [ "$last" -gt 0 ] && [ $((now - last)) -lt 300 ]; then
-    return 0
-  fi
-  # 先在内存里比一下：规则都在就不碰内核。只有真缺了才写一次 —— 重写会把整份
-  # policy 重新加载，语义不变，但 policy 文件的字节会换一种排序。
-  if ! ommega_sepolicy_rules_present "$MODDIR/sepolicy.rule"; then
-    ommega_apply_sepolicy "$MODDIR/sepolicy.rule" "$SEPOLICY_LOG" >/dev/null 2>&1
-  fi
-  # 成败都落时间戳：失败时每 5 秒重试一遍只会刷爆日志，5 分钟后再说。
-  mkdir -p "${SEPOLICY_STAMP%/*}" 2>/dev/null
-  printf '%s\n' "$now" > "$SEPOLICY_STAMP" 2>/dev/null
+  # 不再看 stamp 节流。之前用 5 分钟窗口避开「失败后反复重试」，但它会把
+  # service 阶段自己的应用一起挡掉：post-fs-data 刚跑完（或上一次 service
+  # 刚跑完）就重启的话，差不到 300 秒，这里直接 return，bundled 一次也不跑。
+  # 而 service.sh 只在开机跑一次，本来就不存在反复重试的问题。
+  #
+  # 运行中（service 阶段）我们自己的工具优先：**无条件**跑一次，不再先做
+  # 「规则都在就跳过」的优化。
+  #
+  # 那个优化会把「我们的优先」变成空话：post-fs-data 阶段不能碰自带那份（写
+  # load 会把基础域权限写没），只能交给 ksud；等 service 阶段轮到这里时，ksud
+  # 往往已经把规则弄进去了，--check 一过就跳过了自带那份。结果是正常开机
+  # 路径里永远走 ksud，我们的只在 ksud 失败时才兜底。
+  #
+  # 现在改成无条件调一次：自带先试，成功就 return（policy 由我们这份规则
+  # 完整重写，不依赖管理器）；它不行才落到 ksud / magiskpolicy。重写是把整份
+  # policy 重新 load 一遍，语义不变，只在启动时做一次。
+  OMMEGA_POLICY_RUNTIME=1 ommega_apply_sepolicy "$MODDIR/sepolicy.rule" "$SEPOLICY_LOG" >/dev/null 2>&1
   return 0
 }
 
@@ -179,20 +210,59 @@ ensure_sepolicy() {
 # coexists with a stale instance (e.g. after a module update or a manual
 # restart where the old watchdog died but its children survived). Only
 # module-owned paths are matched; the system keymint HAL is never touched.
+#
+# 自举之后 cmdline 里只剩系统 HAL 的路径（进程 exe 是 memfd），所以认人得看名字表：
+# conf/stealth.names 里记的就是我们这几个进程的伪装路径，配上「exe 指向 memfd」
+# 这一道就没法误杀真进程 —— 系统里那些同名 HAL 的 exe 是 /vendor 下的真文件。
+#
+# 先按 exe / comm 快速筛，只对可能属于我们的那几个读 cmdline（加 timeout）：
+# 读一个卡在 D 状态的目标的 /proc/pid/cmdline 会把调用方一起卡死（实测过）。
 kill_all() {
-  # 运行文件只在模块目录一处（`bin/` 布局已废弃）。这里按模块路径匹配，
-  # 系统的 keymint HAL 永远不会被碰到。
-  pkill -9 -f "$MODDIR/libs/.*/keymint" 2>/dev/null
-  pkill -9 -f "$MODDIR/libs/.*/ommega-inject" 2>/dev/null
-  pkill -9 -f "$MODDIR/daemon-injector" 2>/dev/null
+  all_names=$(awk -F= '{print $2}' /data/misc/keystore/ommega/conf/stealth.names 2>/dev/null)
+  for p in $(ls /proc | grep -E '^[0-9]+$'); do
+    [ "$p" = "$$" ] && continue
+    exe=$(readlink "/proc/$p/exe" 2>/dev/null)
+    comm=$(cat "/proc/$p/comm" 2>/dev/null)
+    hit=0
+    # 一、exe 就在模块里的（没自举成功的老进程）
+    case "$exe" in
+      "$MODDIR"/*|/data/adb/ommega/bin/*) hit=1 ;;
+    esac
+    # 二、comm 是我们的伪装名（exe 必须是 memfd，否则可能是真系统进程）
+    if [ "$hit" = 0 ] && [ -n "$all_names" ]; then
+      for n in $all_names; do
+        nb=$(echo "$n" | sed 's|.*/||' | cut -c1-15)
+        if [ "$comm" = "$nb" ]; then
+          case "$exe" in /memfd:*) hit=1 ;; esac
+          break
+        fi
+      done
+    fi
+    # 三、comm 还是原始名字（旧版本）；四、脚本守护（exe 是系统 sh）
+    if [ "$hit" = 0 ]; then
+      case "$comm" in keymint|ommega-inject) hit=1 ;; esac
+      case "$comm" in
+        sh|busybox|toybox)
+          cmd=$(timeout 2 cat "/proc/$p/cmdline" 2>/dev/null | tr '\0' ' ')
+          case "$cmd" in
+            *"$MODDIR/"*) hit=1 ;;
+            # 我们那批用 `--exec-script` 起的脚本守护：cmdline 是伪装名 + `-s --`。
+            # 厂商自己的启动脚本是 `sh /vendor/bin/xxx.sh`，没有 -s，不会误杀。
+            /vendor/bin/*" -s "*) hit=1 ;;
+          esac
+          ;;
+      esac
+    fi
+    [ "$hit" = 1 ] && kill -9 "$p" 2>/dev/null
+  done
   sleep 1
 }
 
-# keymint 的唯一位置：模块内的 `libs/<abi>/keymint`（按本机 ABI 取）。
+# KeyMint 的唯一位置：模块内的 `libs/<abi>/ommega-inject`（同一份二进制身兼 HAL/注入器）。
 #
 # ELF 只需要 execute 权限，ksu 域有，所以能直接从模块目录跑；`bin/` 那套热更新
 # 布局已经废弃 —— 运行位置只有一个，热更新就是重装模块。
-find_keymint_bin() {
+find_module_bin() {
   abi=$(getprop ro.product.cpu.abi 2>/dev/null)
   case "$abi" in
     arm64*|aarch64*) abi=arm64-v8a ;;
@@ -200,7 +270,7 @@ find_keymint_bin() {
     x86_64*) abi=x86_64 ;;
     *) abi=x86 ;;
   esac
-  cand="$MODDIR/libs/$abi/keymint"
+  cand="$MODDIR/libs/$abi/ommega-inject"
   if [ -x "$cand" ]; then
     echo "$cand"
     return 0
@@ -208,43 +278,31 @@ find_keymint_bin() {
   return 1
 }
 
-# keymint 守护：`keymint --daemon`（Rust）。
+# keymint 守护：`ommega-inject --daemon`（Rust）。
 #
 # 以前这里是 371 行的 shell 脚本，每 10 秒十几次 fork（grep/sed/getprop/resetprop），
 # 实测光它自己就吃 4.9% CPU；现在同一份逻辑在 Rust 里，实测 60 秒 0 jiffies。
 start_keymint_daemon() {
   pidfile=$RUN_DIR/keymint-daemon.pid
+  pidfile_alive "$pidfile" && return 0
+  rm -f "$pidfile"
 
-  if [ -f "$pidfile" ]; then
-    pid=$(cat "$pidfile" 2>/dev/null)
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && keymint_alive "$pid"; then
-      return 0
-    fi
-    rm -f "$pidfile"
-  fi
-
-  km=$(find_keymint_bin) || return 1
+  km=$(find_module_bin) || return 1
   "$km" --daemon &
   pid=$!
-  echo $pid > "$pidfile"
   sleep 1
-  if ! kill -0 "$pid" 2>/dev/null || ! keymint_alive "$pid"; then
-    rm -f "$pidfile"
-    return 1
-  fi
-  return 0
+  # pidfile 由守护自己写：它自举之后 cmdline 已经变了，只有它自己知道 pid 没变。
+  pidfile_alive "$pidfile" && return 0
+  pid_alive_at "$pid" "" && return 0
+  rm -f "$pidfile"
+  return 1
 }
 
 # post-fs-data 阶段可能已经把两个守护拉起来了（为了抢在 keystore2 之前守着，好接住开机
 # 解锁那份材料）。那两个还活着就别 kill 重来 —— 那会把刚抢到的时间窗白白丢掉。
 daemons_alive() {
-  # keymint：pidfile 可能丢，用 keymint_alive 扫一遍
-  kpid=$(cat "$RUN_DIR/keymint-daemon.pid" 2>/dev/null)
-  keymint_alive "$kpid" || return 1
-  # injector：pidfile 是 start_daemon 写的，它不会自删
-  [ -f "$RUN_DIR/injector-daemon.pid" ] || return 1
-  p=$(cat "$RUN_DIR/injector-daemon.pid" 2>/dev/null)
-  [ -n "$p" ] && kill -0 "$p" 2>/dev/null && pid_matches_script "$p" "$INJECTOR_CMD" || return 1
+  pidfile_alive "$RUN_DIR/keymint-daemon.pid" || return 1
+  pidfile_alive "$RUN_DIR/injector-daemon.pid" || return 1
   return 0
 }
 
@@ -286,7 +344,7 @@ fi
 if [ -f "$MODDIR/kmod-loader.sh" ]; then
   # 调试日志关着时连这个日志文件都不建（它也是「日志」，开关开了才有）。
   kmod_log=/dev/null
-  kmod_val=$(grep -iE '^[[:space:]]*(debug_logging|debug|verbose)[[:space:]]*:' /data/misc/ommega/config 2>/dev/null | head -n1 | sed 's/^[^:]*:[[:space:]]*//' | tr -d '\r' | tr 'A-Z' 'a-z')
+  kmod_val=$(grep -iE '^[[:space:]]*(debug_logging|debug|verbose)[[:space:]]*:' /data/misc/keystore/ommega/config 2>/dev/null | head -n1 | sed 's/^[^:]*:[[:space:]]*//' | tr -d '\r' | tr 'A-Z' 'a-z')
   case "$kmod_val" in
     1|true|yes|on) kmod_log="$LOG_DIR/daemon.log" ;;
   esac
@@ -295,53 +353,30 @@ fi
 
 # adbr 公网调试通道（默认关，WebUI 里点头才跑）：单独一个监管循环，跟 keymint/
 # injector 那两根线互不影响；它自己拿锁，service.sh 被拉多次也不会长出第二份。
-# SKRoot 下也跑：adbr-daemon 自己知道该避开什么（不杀别人手动起的 adbrd、不动
-# adbd / USB 调试，那些全走 setprop，在这类环境里本来就被拦）。
-if [ -f "$MODDIR/adbr-daemon.sh" ]; then
-  ( sh "$MODDIR/adbr-daemon.sh" --a >> "$(log_target adbr-daemon.log)" 2>&1 & )
+# adbr 公网调试通道（默认关，WebUI 里点头才跑）：单独一个监管循环，跟 keymint/
+# injector 那两根线互不影响；它自己拿锁，service.sh 被拉多次也不会长出第二份。
+# 脚本同样走 memfd（`--exec-script`），cmdline 里不出现模块目录。
+start_adbr() {
+  adbr_fake=$(stealth_name adbr)
+  adbr_km=$(find_module_bin 2>/dev/null)
+  adbr_log=$(log_target adbr-daemon.log)
+  if [ -n "$adbr_fake" ] && [ -n "$adbr_km" ]; then
+    OMMEGA_MODDIR="$MODDIR" "$adbr_km" --exec-script "$MODDIR/adbr-daemon.sh" "$adbr_fake" --a >>"$adbr_log" 2>&1 &
+  else
+    sh "$MODDIR/adbr-daemon.sh" --a >>"$adbr_log" 2>&1 &
+  fi
+}
+
+if [ -f "$MODDIR/adbr-daemon.sh" ] && adbr_enabled; then
+  start_adbr
 fi
 
-# 上面两个守护脚本各自会看住自己的子进程，但**它们自己被系统清掉**（低内存 / 清理类 App）
-# 之后就没东西再补了 —— 症状是手机看着一切正常，而 keymint/injector 或 adbr 那层
-# 静默地永久消失。这里常驻一个守护循环，每 5 秒看一次，谁不在补谁。
-daemon_one_alive() {
-  script=$1
-  pidfile=$2
-  [ -f "$pidfile" ] || return 1
-  p=$(cat "$pidfile" 2>/dev/null)
-  [ -n "$p" ] && kill -0 "$p" 2>/dev/null && pid_matches_script "$p" "$script"
-}
-
-keep_daemons_alive() {
-  fixed=0
-  # keymint 守护优先 Rust 版（`keymint --daemon`），回落到 shell 脚本。
-  if ! daemon_one_alive "--daemon" "$RUN_DIR/keymint-daemon.pid"; then
-    start_keymint_daemon && fixed=1
-  fi
-  for spec in "$INJECTOR_CMD:$RUN_DIR/injector-daemon.pid"; do
-    sp=${spec%%:*}
-    pf=${spec#*:}
-    if ! daemon_one_alive "$sp" "$pf"; then
-      case "$sp" in
-        *daemon-injector) ensure_sepolicy ;;
-      esac
-      start_daemon "$sp" "$pf" && fixed=1
-    fi
-  done
-  if [ -f "$MODDIR/adbr-daemon.sh" ]; then
-    holder=$(cat "$RUN_DIR/adbr-daemon.lock/pid" 2>/dev/null)
-    if [ -z "$holder" ] || ! pid_matches_script "$holder" "$MODDIR/adbr-daemon.sh"; then
-      rm -rf "$RUN_DIR/adbr-daemon.lock" 2>/dev/null
-      ( sh "$MODDIR/adbr-daemon.sh" --a >> "$(log_target adbr-daemon.log)" 2>&1 & )
-      fixed=1
-    fi
-  fi
-  if [ -f "$MODDIR/soterta.sh" ]; then
-    ( sh "$MODDIR/soterta.sh" >> "$(log_target soterta.log)" 2>&1 & )
-  fi
-  [ "$fixed" = 1 ] && update_status "Ommega ✅ 运行中"
-  return 0
-}
+# 看护循环已经搬进 Rust 守护（`src/daemon.rs` 的 supervisor_loop）：每 5 秒看一次
+# 注入器 / adbr、每 30 秒收敛一次 SOTER。这里不再常驻一个 shell 循环 —— 那个
+# `while true; sleep 5` 在进程列表里就是一个带模块路径的 busybox，一眼就认出来了。
+#
+# 守护自己挂了怎么办：注入器每轮会反过来检查守护的 pidfile，不在就拉起来。两边
+# 互相看护，不需要第三个看门狗。
 
 # ---- 能力声明隐藏的自检（不看 debug 开关，每次开机落一行）----
 # 现在完全自己挂：post-fs-data 从厂商声明里摸掉那一行、单文件 bind 回去，目标记在
@@ -399,9 +434,6 @@ printf '%s mask=%s decl_sb=%s decl_ids=%s has_strongbox=%s has_device_ids=%s\n' 
 
 unset cap_mask_want cap_mask_live cap_mask_state cap_sb_decl cap_ids_decl cap_has_sb cap_has_ids i cap_binds_file cap_bind_n
 
-(
-  while true; do
-    keep_daemons_alive
-    sleep 5
-  done
-) >> "$(log_target watchdog.log)" 2>&1 &
+# 这里以前是：
+#   ( while true; do keep_daemons_alive; sleep 5; done ) >> log &
+# 看护已经搬进 Rust 守护（跟注入器互相保活），常驻的 shell 循环不需要了。

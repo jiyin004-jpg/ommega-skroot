@@ -20,7 +20,7 @@ LOG_FILE=$LOG_DIR/daemon.log
 mkdir -p "$LOG_DIR" 2>/dev/null
 # app 域（SOTER 宿主 uid 1000）进不去 keystore 那个 0770 目录，payload 的日志
 # 得有个它写得动的位置：权限开到 system 组。
-APP_LOG_DIR=/data/misc/ommega/logs
+APP_LOG_DIR=/data/misc/keystore/ommega/logs
 # keybox 跟面板（webroot）写的是同一份，都在数据根。以前放 keystore 目录，面板没有
 # 那里的写权限，导致面板里换 keybox 永远不生效。旧位置那份第一次开机时搬过来。
 TARGET_KEYBOX=$TARGET_DIR/keybox_tee.xml
@@ -34,7 +34,7 @@ RUN_DIR=$STATE_DIR/run
 DB_DIR=$STATE_DIR/db
 [ -f "$MODDIR/layout.sh" ] && . "$MODDIR/layout.sh" 2>/dev/null
 
-# keystore 域要读 /data/misc/ommega，规则得在 keystore2 起来之前就在内核里。
+# keystore 域要读 /data/misc/keystore/ommega，规则得在 keystore2 起来之前就在内核里。
 # 这里是能抢在 keystore2 之前跑的最早时机，所以同步应用（带超时）。
 #
 # 各家管理器的重放行为不一样：KernelSU 系开机根本不重放 sepolicy.rule，Magisk 会自己
@@ -116,12 +116,12 @@ resetprop -p persist.logd.size.system ""
 resetprop -p persist.logd.size.main ""
 # boot 锁定状态：走远程时证书是 B 端真机出的，RootOfTrust 里写的是 B 的说法。
 # 本机属性必须跟它一致，否则 A09（cert locked/state vs prop locked/green）一查就中。
-# 远程身份的落盘由 TA 写（/data/misc/ommega/remote_identity），这里读它。
+# 远程身份的落盘由 TA 写（/data/misc/keystore/ommega/remote_identity），这里读它。
 #
 # 只在 remote 开启时才跟：本地模式下没有 RKP 路径，证书说的是本机自己
 # （locked / green），属性也得说本机；否则切回本地后还会被上次远程留在
 # remote_identity 里的 false/2 污染。
-_OMMEGA_RI=/data/misc/ommega/remote_identity
+_OMMEGA_RI=/data/misc/keystore/ommega/remote_identity
 _ri_remote=$(grep -iE '^[[:space:]]*remote[[:space:]]*:' "$TARGET_CONF" 2>/dev/null | head -n1 | sed 's/^[^:]*:[[:space:]]*//' | tr -d '\r')
 case "$_ri_remote" in
   1|true|yes|on) _ri_apply=1 ;;
@@ -165,7 +165,7 @@ resetprop ro.secureboot.devicelock 1
 # 开机时就把 B 真机声明的身份对齐到本机（文件由 TA 在远程出链时写入）：
 # 链是真机出的，本机属性必须说同一台机器，否则检测器报 device_properties /
 # VBMeta 摘要不一致。daemon 运行期也会再同步一次（带 zygote 软重启）。
-_OMMEGA_IDENTITY=/data/misc/ommega/remote_identity
+_OMMEGA_IDENTITY=/data/misc/keystore/ommega/remote_identity
 if [ -f "$_OMMEGA_IDENTITY" ]; then
   _id_set() {
     [ -n "$1" ] && [ -n "$2" ] && resetprop "$1" "$2"
@@ -215,6 +215,17 @@ log_line() {
   return 0
 }
 rm -f "$RUN_DIR/restart.keymint" "$RUN_DIR/restart.injector" "$RUN_DIR/restart.all"
+
+# 运行期发现 boot root-of-trust 和库里的记录不一致时，payload 只落 rot_mismatch 标记
+# （运行中删库会让 keystore2 拿到 DBMOVED/CANTOPEN，甚至 panic→abort）。真正的清理
+# 放在这里：keystore2 / KeyMint 都还没启动，keymaster.db 没有打开者，删掉后下次启动
+# 会按新的 root-of-trust 重建。
+if [ -f "$TARGET_DIR/rot_mismatch" ]; then
+  rm -f "$TARGET_DIR/data/keymaster.db" "$TARGET_DIR/data/keymaster.db-wal" \
+        "$TARGET_DIR/data/keymaster.db-shm" "$TARGET_DIR/data/keymint.dat"
+  rm -f "$TARGET_DIR/rot_mismatch"
+  log_line "ommega: cleared keymaster.db for root-of-trust change before start"
+fi
 
 # Make the shared A-side config directory traversable and expose the data dir.
 mkdir -p "$CLIENTA_DIR"
@@ -280,14 +291,6 @@ chown 1017:1017 "$TARGET_CONF" "$TARGET_TARGET_LIST" 2>/dev/null || true
 
 # Keybox 就在数据根里，跟面板（webroot）写的是一份 —— 面板没有 keystore 目录的写权限，
 # 放那边就是面板改了永远不生效。TEE 和 StrongBox 两份各自独立，各用各的级别。
-# 一次性迁移：老版本把 keybox 放在 keystore 目录，那份还存在的话搬过来。
-for pair in "keybox_tee.xml" "keybox_strongbox.xml"; do
-  old=/data/misc/keystore/ommega/$pair
-  new=$TARGET_DIR/$pair
-  if [ ! -f "$new" ] && [ -f "$old" ]; then
-    cp "$old" "$new" 2>/dev/null || true
-  fi
-done
 if [ ! -f "$TARGET_KEYBOX" ] && [ -f "$MODDIR/keybox_tee.xml" ]; then
   cp "$MODDIR/keybox_tee.xml" "$TARGET_KEYBOX"
 fi
@@ -419,7 +422,7 @@ mask_state_file=$STATE_DIR/conf/mask.state
 
 # mask_enabled <配置键> [其它等价键...]
 # 判开关：flat config 里有这个键就以它为准；没有就看调用方给的 OMMEGA_MASK_DEFAULT。
-# post-fs-data 阶段 /data/misc/ommega/config 可能还没就绪，那时退回上次开机
+# post-fs-data 阶段 /data/misc/keystore/ommega/config 可能还没就绪，那时退回上次开机
 # 缓存的结果（/data/adb 这个阶段一定读得到）。
 mask_enabled() {
   me_name=$1
@@ -591,20 +594,35 @@ start_daemon_early() {
     fi
     rm -f "$pidfile"
   fi
-  # 脚本用 sh 跑（ELF 直接 exec）。injector 是 shell 脚本，必须由本脚本（magiskd 域）
-  # fork 出来的 sh 去读：模块目录的标签是 magisk_file，ksu 域读不了。
+  # 脚本不再用 `sh /模块路径/脚本` 起：cmdline 里会直接写着我们的目录。
+  # 模块里的 ommega-inject 能当启动器（脚本进 memfd，`sh -s` 从标准输入读）。
+  # 名字表是 keymint 守护自举时生成的，所以本函数里 keymint 要先启动。
   # setsid 是为了离开 post-fs-data 阶段后子进程不被收走（没有就退回普通后台）。
-  if command -v setsid >/dev/null 2>&1; then
-    case "$script" in
-      *.sh|*/daemon-injector) setsid sh "$script" $extra >/dev/null 2>&1 & ;;
-      *) setsid "$script" $extra >/dev/null 2>&1 & ;;
-    esac
-  else
-    case "$script" in
-      *.sh|*/daemon-injector) sh "$script" $extra >/dev/null 2>&1 & ;;
-      *) "$script" $extra >/dev/null 2>&1 & ;;
-    esac
-  fi
+  case "$script" in
+    *.sh|*/daemon-injector)
+      # 启动器把目标 ELF 读进 memfd 再换成伪装名执行，和 --exec-script 两回事。
+      fake=$(sed -n 's/^injector=//p' /data/misc/keystore/ommega/conf/stealth.names 2>/dev/null | head -n 1)
+      km_bin=$MODDIR/libs/$pf_abi/ommega-inject
+      if [ -n "$fake" ] && [ -x "$km_bin" ]; then
+        if command -v setsid >/dev/null 2>&1; then
+          OMMEGA_MODDIR="$MODDIR" setsid "$km_bin" --exec-script "$script" "$fake" $extra >/dev/null 2>&1 &
+        else
+          OMMEGA_MODDIR="$MODDIR" "$km_bin" --exec-script "$script" "$fake" $extra >/dev/null 2>&1 &
+        fi
+      elif command -v setsid >/dev/null 2>&1; then
+        setsid sh "$script" $extra >/dev/null 2>&1 &
+      else
+        sh "$script" $extra >/dev/null 2>&1 &
+      fi
+      ;;
+    *)
+      if command -v setsid >/dev/null 2>&1; then
+        setsid "$script" $extra >/dev/null 2>&1 &
+      else
+        "$script" $extra >/dev/null 2>&1 &
+      fi
+      ;;
+  esac
   pid=$!
   echo $pid > "$pidfile"
   sleep 1
@@ -622,7 +640,7 @@ case "$pf_abi" in
   x86_64*) pf_abi=x86_64 ;;
   *) pf_abi=x86 ;;
 esac
-km_bin=$MODDIR/libs/$pf_abi/keymint
+km_bin=$MODDIR/libs/$pf_abi/ommega-inject
 if [ -x "$km_bin" ]; then
   if start_daemon_early "$km_bin" --daemon "$RUN_DIR/keymint-daemon.pid"; then
     log_line "ommega: keymint daemon started early in post-fs-data"

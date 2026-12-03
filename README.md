@@ -3,8 +3,9 @@
 Ommega 的 **SKRoot Pro 版**模块。同一套 A 端业务（远程 TEE 出证 + 本机伪装），
 换成 SKRoot Pro 的模块外壳，单独一份仓库维护。
 
-跟 ommega 主仓库的关系：业务二进制（`keymint` / `ommega-inject` / `resetprop` /
+跟 ommega 主仓库的关系：业务二进制（`ommega-inject` / `resetprop` /
 `ommega-policy`）仍由 ommega 构建，这里只负责"取过来、摆进去、拉起来、给面板"。
+（1.7.17 起 `keymint` 与 `ommega-inject` 已合并成同一个二进制。）
 
 ## 现状
 
@@ -12,7 +13,7 @@ Ommega 的 **SKRoot Pro 版**模块。同一套 A 端业务（远程 TEE 出证 
 
 - 模块能被管理器安装、加载，`--boot` / `--late` 两段按预期拉起，
   模块目录位于 `/data/<root_key 前16位>/modules/<id32>/OmmegaCore`；
-- 注入器能把 `keymint` 的载荷注入 keystore2（`injecting into keystore2 pid=…`，退出码 0），
+- 注入器能把载荷注入 keystore2（`injecting into keystore2 pid=…`，退出码 0），
   出证链路可用：带挑战的密钥生成能拿到完整证书链；
 - 证书中的应用标识（包名、版本号、签名摘要）与系统实现一致；
 - WebUI 能加载，`/api/exec`、`/api/packages` 可用；

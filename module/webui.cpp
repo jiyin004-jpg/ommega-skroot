@@ -71,7 +71,7 @@ std::string status_json(const WebUiContext& ctx) {
     s += "\"pid\":" + std::to_string((long)getpid()) + ",";
     s += "\"uid\":" + std::to_string((long)getuid()) + ",";
     s += "\"running\":{";
-    s += "\"keymint\":" + std::string(alive("keymint") ? "true" : "false") + ",";
+    s += "\"keymint\":" + std::string((alive("ommega-inject") || alive("keymint")) ? "true" : "false") + ",";
     s += "\"injector\":" + std::string(alive("ommega-inject") ? "true" : "false");
     s += "}}";
     return s;

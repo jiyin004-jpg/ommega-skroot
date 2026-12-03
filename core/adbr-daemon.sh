@@ -2,7 +2,7 @@
 
 # adbrd 监管脚本 —— A / B 两端共用同一份，用参数选读哪份配置：
 #
-#   sh adbr-daemon.sh --a   A 端：/data/misc/ommega/config 里的 `adbr:`
+#   sh adbr-daemon.sh --a   A 端：/data/misc/keystore/ommega/config 里的 `adbr:`
 #
 # 设备被公网远控这件事必须由用户显式点头，所以这里只认配置里的开关，不开就不跑：
 #   开关开着 → 保证有一个 adbr 在跑（掉了 2 秒后重拉）
@@ -23,17 +23,26 @@ case "$1" in
 esac
 
 MODDIR=${0%/*}
+
+# 同 injector：把自己 comm 改成伪装名，守护靠 comm 就能判断「我已经在跑」。
+_adbr_tag=$(sed -n 's/^adbr=//p' /data/misc/keystore/ommega/conf/stealth.names 2>/dev/null | head -n 1)
+if [ -n "$_adbr_tag" ]; then
+  # 用 echo -n：echo 会把换行一起写进 comm，名字短于 15 字符时换行不会被截掉，
+  # /proc/<pid>/stat 就会被撑成两行，后面算 starttime 全错，锁里写出坏格式。
+  # printf / dd 直接写这个文件会回 EINVAL（实测），只有内建 echo 能用。
+  echo -n "${_adbr_tag##*/}" > /proc/$$/comm 2>/dev/null
+fi
 STATE_DIR=/data/adb/ommega
 BIN_DIR=$STATE_DIR/bin
 CONF_DIR=$STATE_DIR/conf
 RUN_DIR=$STATE_DIR/run
 DB_DIR=$STATE_DIR/db
 [ -f "$MODDIR/layout.sh" ] && . "$MODDIR/layout.sh" 2>/dev/null
-LOG=/data/misc/ommega/logs/daemon.log
+LOG=/data/misc/keystore/ommega/logs/daemon.log
 mkdir -p "${LOG%/*}" 2>/dev/null
 LOCK_DIR="$RUN_DIR/adbr-daemon.lock"
 
-CONF=/data/misc/ommega/config
+CONF=/data/misc/keystore/ommega/config
 
 # SKRoot 下 adbrd 往往是别人手动起的那份（远程调试就靠它），模块只负责「没有就拉起、
 # 关掉时只收自己起的」：不碰别人的进程，不动 adbd / USB 调试（那些全走 setprop，

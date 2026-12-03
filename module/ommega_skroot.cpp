@@ -5,7 +5,8 @@
 //   * SKRoot 模块只有一次 skroot_module_main，没有 post-fs-data，
 //     所以这里自己分两段：--boot 同步跑（属性/权限/能力声明），--late 丢后台跑（守护）。
 //
-// A 端干活的二进制（keymint / ommega-inject）还是同一套，放在 OmmegaCore/libs/<abi>/ 下，
+// A 端干活的二进制（ommega-inject，同一份身兼 KeyMint 守护与注入器）还是同一套，
+// 放在 OmmegaCore/libs/<abi>/ 下，
 // 脚本也基本沿用，改的几处见 core/service.sh 顶部的注释。
 
 #include <cerrno>
@@ -23,7 +24,7 @@
 #include "util.hpp"
 #include "webui.hpp"
 
-#define OMMEGA_MOD_VERSION "1.0.4"
+#define OMMEGA_MOD_VERSION "1.0.11"
 #define CORE_SUBDIR "OmmegaCore"
 
 using namespace ommega;

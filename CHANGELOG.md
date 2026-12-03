@@ -1,5 +1,14 @@
 # 更新日志
 
+## 1.0.11
+
+- 同步 A 端 1.8.1：`keymint` 与 `ommega-inject` 已合并为单一二进制 `ommega-inject`（`--daemon` 跑 KeyMint 守护，默认走注入器）。旧版本仍按 `libs/<abi>/keymint` 查找和启动，A 端新包已不再提供该文件，导致模块装好后守护起不来、面板看着正常但认证全部失败。
+- `build.py`：必需二进制改为 `ommega-inject / resetprop / ommega-policy`，打包自检同步改查 `ommega-inject`。
+- 同步 1.7.17～1.8.1 的脚本改动：新的 SOTER 宿主接管判定、StrongBox HAL 收敛、独立 `ommega-inject` 启动器（memfd 伪装）、sepolicy 规则收敛（permissive 域收敛 + 明确的 allow）、`layout.sh` 的 SELinux 标签与 `remote_identity` 预建。
+- `soterta.sh` / `adbr-daemon.sh` / `daemon-injector` 的模块目录默认值改成从脚本自身路径推导，SKRoot 下不依赖 `/data/adb/modules/ommega`。
+- `layout.sh`：兼容旧布局 —— 如果 `/data/misc/keystore/ommega` 被建成了真目录，会先把内容并回数据根再换成软链；数据根仍在 `/data/misc/ommega`，旧配置与 keybox 不用迁移。
+- 面板同步 1.8.1 新版界面；重新接回 SKRoot 的 `window.OMMEGA_MODDIR` 与 `ksu-shim.js`，`resetprop` 仍取模块内 `bin/resetprop`。
+
 ## 1.0.10
 
 - 同步 A 端 1.7.16 二进制：远程不可用而调用方自带证明密钥时不再硬失败丢 `-1000`（落本地用 keybox 出证）；本地模式下私钥在 B 端的那把证明密钥不再拿去本地签名。

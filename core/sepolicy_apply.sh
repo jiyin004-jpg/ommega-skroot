@@ -1,22 +1,13 @@
-# 把模块目录里的 sepolicy.rule 打进内核。post-fs-data.sh 和 service.sh 都 source 这个文件，
-# 免得同一段逻辑抄两遍又各自跑偏（以前 post-fs-data 那侧会重试三次、service 那侧只认 ksud）。
+# 把模块目录里的 sepolicy.rule 打进内核。post-fs-data.sh 和 service.sh 都 source 这个文件。
 #
-# 各家 root 管理器的工具和语法都不一样，这里按能力依次试：
-#   - KernelSU 系（KernelSU / KernelSU-Next / SukiSU / ReSukiSU）：`ksud sepolicy apply <file>`。
-#     ksud 在 /data/adb/ksu/bin 下，不在 PATH 里（个别 fork 会放进 PATH，也认）。
-#   - Magisk 系（Magisk / Delta / Alpha）：`magiskpolicy --live --apply <file>`，
-#     `--apply` 是 24.0 之后才有的选项，正好也是本模块要求的最低版本附近。
-#   - APatch：`/data/adb/ap/bin/magiskpolicy` 是 `/data/adb/apd` 的软链（apd 的多命令入口），
-#     CLI 跟 Magisk 一致，`--live --apply` 同样能用。
-#
-# 还要说清楚一件事：Magisk 和 APatch 开机时都会自己把模块目录里的 sepolicy.rule 读一遍
-# （Magisk 的 sepolicy 模块、APatch 的 `apd/src/module.rs:load_sepolicy_rule`），只有
-# KernelSU 系重放这件事从来不做 —— 这正是这段自愈逻辑存在的原因。所以另外两家即使这里
-# 一条都打不进去，功能上也过得去；日志会写明白到底找没找到工具。
+# 依次试三种工具：
+#   - 自带 `ommega-policy`：不依赖管理器，写完后自己用 `--check` 复核。
+#   - KernelSU 系：`ksud sepolicy apply <file>`（在 /data/adb/ksu/bin 下，也在 PATH 里找）。
+#   - Magisk / APatch：`magiskpolicy --live --apply <file>`。
 #
 # 用法：ommega_apply_sepolicy <rule 文件> [日志文件]
 #   返回 0 时 stdout 打一行「用了哪个工具」，失败返回 1 且 stdout 为空。
-#   日志一行一笔，失败时把每个候选路径的存在情况也记下来，方便现场反馈该补哪个位置。
+#   日志一行一笔；失败时记下每个候选路径的存在情况。
 
 _ommega_policy_log() {
   [ -n "$_OMMEGA_POLICY_LOG" ] || return 0
@@ -147,6 +138,39 @@ ommega_sepolicy_rule_state() {
   printf 'unknown\n'
 }
 
+# 过滤掉策略里不存在的域的 permissive 行：写不存在的类型会在策略里留下悬空项，
+# 自带工具（libsepol）连整份 policy 都读不出来，就只剩管理器工具一条路了。
+# stdout 打过滤后的规则文件路径；没有 permissive 行时直接返回原文件。
+_ommega_policy_filtered_rule() {
+  _src=$1
+  grep -q '^permissive ' "$_src" 2>/dev/null || {
+    printf '%s\n' "$_src"
+    return 0
+  }
+  _dst=/data/adb/ommega/run/sepolicy.filtered
+  [ -d /data/adb/ommega/run ] || _dst=/data/local/tmp/ommega-sepolicy.filtered
+  _types=
+  if [ -r /sys/fs/selinux/policy ] && command -v strings >/dev/null 2>&1; then
+    _types=$_dst.types
+    strings /sys/fs/selinux/policy >"$_types" 2>/dev/null || _types=
+  fi
+  while IFS= read -r _line; do
+    case "$_line" in
+      permissive\ *)
+        _dom=${_line#permissive }
+        _dom=${_dom%%[[:space:]]*}
+        if [ -n "$_types" ] && ! grep -qx "$_dom" "$_types"; then
+          _ommega_policy_log "skip permissive $_dom (not in this policy)"
+          continue
+        fi
+        ;;
+    esac
+    printf '%s\n' "$_line"
+  done <"$_src" >"$_dst"
+  [ -n "$_types" ] && rm -f "$_types"
+  printf '%s\n' "$_dst"
+}
+
 ommega_apply_sepolicy() {
   _OMMEGA_POLICY_RULE=$1
   _OMMEGA_POLICY_LOG=$2
@@ -157,29 +181,31 @@ ommega_apply_sepolicy() {
     _ommega_policy_log "no rule file: ${_OMMEGA_POLICY_RULE:-<empty>}"
     return 1
   fi
+  _OMMEGA_POLICY_RULE=$(_ommega_policy_filtered_rule "$_OMMEGA_POLICY_RULE")
 
-  # 0) 模块自带那份永远是第一选择，不看当前是哪个管理器。
-  #    理由不是「自家的好用」，而是它不依赖任何管理器的返回值：它自己写
-  #    /sys/fs/selinux/load，写完还能用 `--check` 自己复核一遍真正进没进内核。
-  #    管理器的工具靠不住是实测过的：
-  #      - SKRoot（sevenk 那层）的 `ksud sepolicy apply` 回 0 但一条规则都不落；
-  #      - KernelSU 1.4.5 上同样出现过「apply 完 avc 照旧」（见下面第 1 步的注释）。
-  #    2026-11-08 一加 PKX110 / Android 16：走 ksud 时 payload 在 keystore2 里连自己的
-  #    日志都写不进（EACCES），出证请求全透传给系统 keymint，应用侧拿 -74。换自带那份
-  #    立刻正常。所以顺序改成「先试自带的，不行才回落管理器工具」。
-  for _ommega_cand in $(_ommega_policy_bundled_candidates); do
-    _ommega_tool=$(_ommega_policy_resolve "$_ommega_cand") || continue
-    if _ommega_policy_exec_logged "$_ommega_tool" --live --apply "$_OMMEGA_POLICY_RULE"; then
-      if [ "$(ommega_sepolicy_rule_state "$_OMMEGA_POLICY_RULE")" != "missing" ]; then
-        _ommega_policy_log "ok $_ommega_tool --live --apply (bundled)"
-        printf '%s\n' "$_ommega_tool --live --apply"
-        return 0
+  # 0) 先用自带工具（我们的优先）。它直接写 /sys/fs/selinux/load，不依赖管理器。
+  #
+  #    限制：只在**运行中**用（service 阶段会传 OMMEGA_POLICY_RUNTIME=1）。
+  #    post-fs-data 阶段写 load 实测（PKG110 / Android 16）会把基础域权限写没：
+  #    zygote 对 device:file（/dev/null）的读写权限丢失，app 进程一 fork 就 SIGABRT。
+  #    那个阶段边上还有管理器在打补丁，两次写交错也容易出事。所以开机早期跳过它，
+  #    交给管理器工具；等 service 阶段到了再用我们自己的。
+  if [ "${OMMEGA_POLICY_RUNTIME:-}" = "1" ] || [ "${OMMEGA_BUNDLED_POLICY:-}" = "1" ]; then
+    for _ommega_cand in $(_ommega_policy_bundled_candidates); do
+      _ommega_tool=$(_ommega_policy_resolve "$_ommega_cand") || continue
+      if _ommega_policy_exec_logged "$_ommega_tool" --live --apply "$_OMMEGA_POLICY_RULE"; then
+        if [ "$(ommega_sepolicy_rule_state "$_OMMEGA_POLICY_RULE")" != "missing" ]; then
+          _ommega_policy_log "ok $_ommega_tool --live --apply (bundled)"
+          printf '%s\n' "$_ommega_tool --live --apply"
+          return 0
+        fi
+        _ommega_policy_log "bundled applied but rules still missing; falling through"
+      else
+        _ommega_policy_log "fail $_ommega_tool --live --apply (bundled)"
       fi
-      _ommega_policy_log "bundled applied but rules still missing; falling through"
-    else
-      _ommega_policy_log "fail $_ommega_tool --live --apply (bundled)"
-    fi
-  done
+    done
+  fi
+
 
   # 1) KernelSU 系：整份文件一次 apply（ksud 自己的解析器按行读，列表长度有上限，
   #    sepolicy.rule 里已经按它的上限拆好了）。
@@ -188,7 +214,7 @@ ommega_apply_sepolicy() {
     if _ommega_policy_exec "$_ommega_tool" sepolicy apply "$_OMMEGA_POLICY_RULE"; then
       # ksud 的 rc=0 只说明「解析没报错」，不保证写进内核：PKG110 上 KernelSU 1.4.5
       # 实测 apply 完 avc 照旧、`--check` 仍报缺。所以有自带那份就拿它复核一次，
-      # 真缺就继续往下走 —— 下一级是直接写 /sys/fs/selinux/load，那是真的。
+      # 真缺就继续往下走。
       if [ "$(ommega_sepolicy_rule_state "$_OMMEGA_POLICY_RULE")" = "missing" ]; then
         _ommega_policy_log "ksud reported ok but rules still missing; falling through"
         continue
@@ -211,13 +237,7 @@ ommega_apply_sepolicy() {
     _ommega_policy_log "fail $_ommega_tool --live --apply"
   done
 
-  # 3) 到这儿说明自带的和管理器的都没把规则弄进去。不再拿自带那份重试一遍 ——
-  #    第 0 步已经试过并复核过了，重复 apply 只会多写一次 /sys/fs/selinux/load。
-  #
-  #    一个能用的工具都没有的情况：管理器既不在 KernelSU 那条路上，也没给
-  #    magiskpolicy 的入口（改过二进制名、或者压根不带工具），自带那份也没拷进来。
-  #    规则这时只能靠管理器自己开机重放 —— Magisk / APatch 会，KernelSU 不会。
-  #    这行日志就是为这种情况留的。
-  _ommega_policy_report_candidates
+  # 3) 到这儿说明自带的和管理器的都没把规则弄进去。不再重复写 load。
+  #  _ommega_policy_report_candidates
   return 1
 }
