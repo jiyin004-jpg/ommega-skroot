@@ -66,7 +66,12 @@ if [ "${SKROOT_MODE:-0}" = "1" ]; then
   # 不再依赖只有 Keystore/Credstore 能调的 system provider。
   export OMMEGA_KEEP_ROOT=1
   mkdir -p /data/adb/modules /data/misc/keystore 2>/dev/null
-  ln -sfn "$MODROOT" /data/adb/modules/ommega 2>/dev/null
+  # 直接指到 OmmegaCore：keymint / injector / 脚本都按
+  # `/data/adb/modules/ommega/libs/<abi>/...` 找自己。指到私有目录时还得在私有目录里
+  # 再建一条 `libs` 软链，SKRoot 每次开机可能换私有目录、软链就丢，注入器于是报
+  # `injector binary not found`。指到 OmmegaCore 没有这个中间层。
+  ln -sfn "$MODDIR" /data/adb/modules/ommega 2>/dev/null
+  # 兼容仍然读私有目录下 libs 的旧逻辑；失败不影响上面的主路径。
   ln -sfn "$MODDIR/libs" "$MODROOT/libs" 2>/dev/null
   # /data/misc/keystore/ommega 必须是软链；万一被谁建成了真目录，先把里面的东西
   # 挪进数据根（同名文件以数据根里已有的为准），再换成软链。

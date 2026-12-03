@@ -24,7 +24,7 @@
 #include "util.hpp"
 #include "webui.hpp"
 
-#define OMMEGA_MOD_VERSION "1.0.11"
+#define OMMEGA_MOD_VERSION "1.0.12"
 #define CORE_SUBDIR "OmmegaCore"
 
 using namespace ommega;

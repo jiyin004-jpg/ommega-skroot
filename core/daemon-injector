@@ -93,12 +93,20 @@ device_abi() {
 find_module_injector() {
   # 唯一位置：模块内 `libs/<abi>/ommega-inject`。
   # 不搜模块根、不遍历其它 ABI：那都会在打包残缺时静默选错架构的二进制。
-  local abi
+  local abi base cand
   abi=$(device_abi)
-  if [ -n "$abi" ] && [ -f "$MODDIR/libs/$abi/ommega-inject" ]; then
-    echo "$MODDIR/libs/$abi/ommega-inject"
-    return 0
-  fi
+  [ -n "$abi" ] || return 1
+  # SKRoot 下 MODDIR 可能通过 `/data/adb/modules/ommega` 软链进来；如果那条软链指向
+  # 模块私有目录而私有目录里的 `libs` 没建出来，就直接认私有目录下的 OmmegaCore。
+  for base in "$MODDIR" "$(readlink -f "$MODDIR" 2>/dev/null)"; do
+    [ -n "$base" ] || continue
+    for cand in "$base/libs/$abi/ommega-inject" "$base/OmmegaCore/libs/$abi/ommega-inject"; do
+      if [ -f "$cand" ]; then
+        echo "$cand"
+        return 0
+      fi
+    done
+  done
   return 1
 }
 

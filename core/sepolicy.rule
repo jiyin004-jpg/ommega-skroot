@@ -11,6 +11,10 @@ permissive keystore
 permissive system_app
 permissive platform_app
 permissive priv_app
+# Android 16/17 的 app 域带 targetSdk 后缀，和上面的基础域名不是同一个类型。
+permissive system_app_36
+permissive platform_app_36
+permissive priv_app_36
 permissive hal_soter
 permissive hal_soter_default
 permissive hal_soter_qti
@@ -56,7 +60,8 @@ allow keystore system_app_data_file file { read open getattr write create append
 # `self`（当成普通类型名发给内核，内核查不到就 -EINVAL），我们的 ommega-policy
 # 两种都支持。写开之后两条路都能应用。
 allow keystore keystore tcp_socket { create connect read write getattr shutdown }
-allow keystore sysfs_net { dir { read open getattr search } file { read open getattr } }
+allow keystore sysfs_net dir { read open getattr search }
+allow keystore sysfs_net file { read open getattr }
 allow keystore permissionmgr_service service_manager find
 
 # 工程模式建 ID attestation 钥匙时检查调用方的 gen_unique_id。
@@ -74,3 +79,12 @@ allow keystore keystore unix_stream_socket { create bind listen accept connect w
 allow shell system_data_file dir { search open read getattr }
 allow shell system_data_file file { open read getattr map }
 allow shell system_data_file lnk_file { read getattr }
+
+# SKRoot 下 KeyMint 守护/HAL 跑在 shell 域（不是 keystore 域），它要直接读写数据根：
+# keymaster.db 的 SQLite 会 lock/journal/unlink/rename，config.toml 是「建临时文件再
+# rename」的原子替换，keymint.log 落在 system_app_data_file 的 logs 里。SELinux 规则
+# 没进来时这里会每 100ms 刷一条 avc denied；规则补齐后这些访问必须全放行。
+allow shell system_data_file dir { search open read write add_name remove_name rename lock setattr }
+allow shell system_data_file file { open read write create append getattr setattr rename unlink lock map }
+allow shell system_app_data_file dir { search open read write add_name remove_name rename lock setattr }
+allow shell system_app_data_file file { open read write create append getattr setattr rename unlink lock map }

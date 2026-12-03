@@ -1,5 +1,15 @@
 # 更新日志
 
+## 1.0.12
+
+- 修复 Android 16/17 上 `ommega-policy` 解析失败导致 SELinux 规则一条都没应用的问题：内核 policy 新增了 `netif_wildcard`、`genfs_seclabel_wildcard`、`functionfs_seclabel` 三个 capability，旧 libsepol（3.7）的 `validate_policycaps` 遇到未知位会整份拒绝。补上名字表后 `--live --apply` 恢复正常。
+- SKRoot 下 KeyMint 守护/HAL 跑在 `shell` 域，补上它对数据根的 `lock/write/create/rename/unlink` 等权限；此前即使规则能应用，keymaster.db 也会每 100ms 刷一条 `avc: denied { lock }`，KeyMint 实际不可用。
+- 补 Android 16/17 的 `system_app_36` / `platform_app_36` / `priv_app_36` 域，避免 SOTER 宿主连 RPC socket 被拒。
+- `sepolicy.rule` 里 `sysfs_net` 的「一个 allow 写多个类」改成两条，配合 `ommega-policy` 的语法。
+- 修复 `service.sh` 的 `OMMEGA_POLICY_RUNTIME=1 ommega_apply_sepolicy ...` 在部分 Android sh（mksh）下变量前缀没进函数，service 阶段实际跳过了自带工具；改成显式 `export`。
+- `/data/adb/modules/ommega` 直接指向 `OmmegaCore`：SKRoot 每次开机可能换模块私有目录，旧的「私有目录 + libs 软链」会丢，注入器报 `injector binary not found`。`daemon-injector` 也加了 `readlink -f` 兜底。
+- 同步 ommega 主仓库的 vendor/policy 修复；打包用新的 `ommega-policy`。
+
 ## 1.0.11
 
 - 同步 A 端 1.8.1：`keymint` 与 `ommega-inject` 已合并为单一二进制 `ommega-inject`（`--daemon` 跑 KeyMint 守护，默认走注入器）。旧版本仍按 `libs/<abi>/keymint` 查找和启动，A 端新包已不再提供该文件，导致模块装好后守护起不来、面板看着正常但认证全部失败。
